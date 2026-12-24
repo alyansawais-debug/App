@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Invasive plant checker</title>
+<style>
+:root{color-scheme:light dark;--bg:#e9eee6;--card:#fff;--ink:#17261b;--go:#1f5c3a;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#101a13;--card:#1a281e;--ink:#e6efe4;--go:#8fd3a6;--on:#0e2316}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:34rem;margin:auto;padding:24px 16px}h1{font-family:Georgia,serif;line-height:1.2}
+input,button{width:100%;font:inherit;padding:10px;margin:4px 0 12px;border:1px solid var(--go);border-radius:4px;background:var(--card);color:var(--ink)}
+button{background:var(--go);color:var(--on);font-weight:600}
+#out{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card);padding:16px;border-radius:6px}
+</style></head><body><main>
+<h1>Is this plant invasive here?</h1>
+<label>Plant photo<input id="file" type="file" accept="image/*"></label>
+<img id="pre" alt="Your plant photo" hidden style="max-width:100%;max-height:260px">
+<label>Latitude<input id="lat" placeholder="39.2904"></label>
+<label>Longitude<input id="lon" placeholder="-76.6122"></label>
+<button id="loc">Use my location</button>
+<button id="go">Check plant</button>
+<p id="msg" role="status"></p>
+<div id="out" hidden></div>
+<button id="save" hidden>Download report</button>
+<p><small>Your photo is sent to Pl@ntNet, and your coordinates and the plant name to GBIF. Results are estimates, listed by country only. Confirm with a local expert before acting. Identification by Pl@ntNet; status data from GBIF.</small></p>
+</main>
+<script>
+// Paste your Pl@ntNet key here. In your Pl@ntNet settings, expose the key and authorize only your site's domain.
+const KEY='2b10zouDVXmm4YbThYFCJbHPi';
+const GBIF='https://api.gbif.org/v1';
+const $=id=>document.getElementById(id),say=t=>$('msg').textContent=t;
+let report='';
+async function get(url,opts){
+  const r=await fetch(url,opts);
+  if(!r.ok)throw new Error(r.status===429?'The daily identification limit is used up. Try tomorrow.':r.status===404&&opts?'No plant was recognized. Try a closer photo of leaves or flowers.':`A service returned error ${r.status}.`);
+  return r.json();
+}
+async function shrink(file){
+  const b=await createImageBitmap(file),k=Math.min(1,1400/Math.max(b.width,b.height)),c=document.createElement('canvas');
+  c.width=b.width*k;c.height=b.height*k;c.getContext('2d').drawImage(b,0,0,c.width,c.height);
+  return new Promise(r=>c.toBlob(r,'image/jpeg',.85));
+}
+async function status(name,lat,lon){
+  const places=await get(`${GBIF}/geocode/reverse?lat=${lat}&lng=${lon}`);
+  const code=places.find(p=>p.isoCountryCode2Letter)?.isoCountryCode2Letter;
+  if(!code)return{text:'Unknown: no country found for these coordinates.'};
+  let country=new Intl.DisplayNames(['en'],{type:'region'}).of(code);
+  if(code==='US')country='United States of America '+(lat>50?'Alaska':lat<23&&lon<-154?'Hawaii':'Contiguous');
+  const found=await get(`${GBIF}/dataset/search?type=CHECKLIST&limit=20&q=${encodeURIComponent('Global Register of Introduced and Invasive Species '+country)}`);
+  const words=country.toLowerCase().split(' ');
+  const set=found.results.find(d=>/introduced and invasive/i.test(d.title)&&words.every(w=>d.title.toLowerCase().includes(w)));
+  if(!set)return{country,text:'Unknown: no invasive species checklist found for this country.'};
+  const url=`https://www.gbif.org/dataset/${set.key}`;
+  const hits=(await get(`${GBIF}/species?datasetKey=${set.key}&name=${encodeURIComponent(name)}`)).results;
+  if(!hits.length)return{country,url,text:'Not found on this country’s checklist. This does not prove it is native or harmless.'};
+  for(const h of hits){
+    const [p,d]=await Promise.all(['speciesProfiles','distributions'].map(x=>get(`${GBIF}/species/${h.key}/${x}?limit=100`)));
+    if(p.results.some(x=>x.isInvasive===true||/^(yes|true|invasive)$/i.test(x.isInvasive))||d.results.some(x=>/invasive/i.test(x.degreeOfEstablishment||'')))
+      return{country,url,text:'INVASIVE according to this country’s checklist.'};
+  }
+  return{country,url,text:'Listed on the checklist, but not marked invasive.'};
+}
+$('file').onchange=()=>{
+  const f=$('file').files[0];$('pre').hidden=!f;$('out').hidden=$('save').hidden=true;
+  if(f){$('pre').src=URL.createObjectURL(f);say('Photo added.')}
+};
+$('pre').onerror=()=>{$('pre').hidden=true;say('This photo cannot be previewed. Try a JPG or PNG.')};
+$('loc').onclick=()=>{
+  if(!window.isSecureContext||!navigator.geolocation)return say('Location needs the site to be opened over https. Type the coordinates for now.');
+  say('Finding your location…');
+  navigator.geolocation.getCurrentPosition(
+    p=>{$('lat').value=p.coords.latitude.toFixed(4);$('lon').value=p.coords.longitude.toFixed(4);say('')},
+    e=>say(e.code===1?'Location is blocked. Allow it for this site in your browser and phone settings, then try again.':'Your location could not be found. Try again or type the coordinates.'),
+    {timeout:15000,maximumAge:60000});
+};
+$('go').onclick=async()=>{
+  const f=$('file').files[0],a=$('lat').value.trim(),o=$('lon').value.trim(),lat=+a,lon=+o;
+  if(!f)return say('Add a plant photo first.');
+  if(!a||!o||!(Math.abs(lat)<=90)||!(Math.abs(lon)<=180))return say('Enter valid coordinates.');
+  $('go').disabled=true;$('out').hidden=$('save').hidden=true;say('Checking…');
+  try{
+    const form=new FormData();
+    form.append('images',await shrink(f),'plant.jpg');form.append('organs','auto');
+    const top=(await get(`https://my-api.plantnet.org/v2/identify/all?api-key=${KEY}`,{method:'POST',body:form})).results[0];
+    const name=top.species.scientificNameWithoutAuthor,score=Math.round(top.score*100);
+    let s;
+    if(top.score<.3)s={text:'Unknown: the identification is too uncertain to judge. Try another photo.'};
+    else try{s=await status(name,lat,lon)}catch(e){s={text:'Unknown: the status lookup failed. Try again.'}}
+    report=['Invasive plant report',`Date: ${new Date().toLocaleDateString()}`,`Coordinates: ${lat}, ${lon}`,`Country: ${s.country||'not determined'}`,`Plant: ${top.species.commonNames?.[0]||'no common name'} (${name})`,`Pl@ntNet match score: ${score}%`,`Status: ${s.text}`,`Source: ${s.url||'none'}`,'This is an estimate. Confirm with a local expert.'].join('\n');
+    $('out').textContent=report;$('out').hidden=$('save').hidden=false;say('');
+  }catch(e){say(e instanceof TypeError?'Could not reach a service. Check your connection, API key and authorized domain.':e.message)}
+  finally{$('go').disabled=false}
+};
+$('save').onclick=()=>{
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([report],{type:'text/plain'}));a.download='plant-report.txt';a.click();
+};
+</script></body></html>
